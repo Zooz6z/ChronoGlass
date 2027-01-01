@@ -140,8 +140,7 @@ fun WatchCenterScreen(
                     WatchBezelPreview(selectedPreset, customBitmap, clockPosition, colorChoices[clockColorIndex], showWidgets, state.batteryPercent, state.steps)
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(state.connectedName ?: strings.notConnected, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                        Text("${state.connectedModel.chipset}
-${state.firmwareVersion} • MTU ${state.negotiatedMtu}B", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${state.connectedModel.chipset}\n${state.firmwareVersion} • MTU ${state.negotiatedMtu}B", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(state.statusMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                         if (state.status == ConnectionStatus.READY) {
                             OutlinedButton(onClick = { bleManager.disconnect() }, modifier = Modifier.fillMaxWidth()) { Text(strings.disconnect) }
