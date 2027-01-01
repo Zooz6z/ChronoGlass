@@ -13,11 +13,18 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.RingtoneManager
 import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import com.zeyad.chronoglass.data.HealthSnapshot
 import com.zeyad.chronoglass.data.PacketLogEntry
 import com.zeyad.chronoglass.data.SavedWatch
+import com.zeyad.chronoglass.data.WatchAlarm
 import com.zeyad.chronoglass.data.WatchDatabase
+import com.zeyad.chronoglass.data.WeatherRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,45 +38,46 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
-enum class ConnectionStatus {
-    IDLE, SCANNING, CONNECTING, DISCOVERING, READY, RECONNECTING, ERROR
-}
+enum class ConnectionStatus { IDLE, SCANNING, CONNECTING, DISCOVERING, READY, RECONNECTING, ERROR }
 
-data class ScannedWatch(
-    val address: String,
-    val name: String,
-    val rssi: Int,
-    val model: WatchModel,
-    val isLikelyHkWatch: Boolean
-)
+data class ScannedWatch(val address: String, val name: String, val rssi: Int, val model: WatchModel, val isHkWearFit: Boolean)
 
 data class DiscoveredCharacteristicInfo(
-    val serviceUuid: String,
-    val charUuid: String,
-    val canRead: Boolean,
-    val canWrite: Boolean,
-    val canWriteNoResponse: Boolean,
-    val canNotify: Boolean,
-    val canIndicate: Boolean
+    val serviceUuid: String, val charUuid: String,
+    val canRead: Boolean, val canWrite: Boolean, val canWriteNoResponse: Boolean, val canNotify: Boolean, val canIndicate: Boolean
 )
 
 data class WatchUiState(
     val status: ConnectionStatus = ConnectionStatus.IDLE,
-    val statusMessage: String = "Ready to pair HK11 / HK12 Pro Max",
+    val statusMessage: String = "Tap Scan HK to pair HK11 / HK12 Pro Max",
     val connectedName: String? = null,
     val connectedAddress: String? = null,
-    val connectedModel: WatchModel = WatchModel.HK12_PRO_MAX,
+    val connectedModel: WatchModel = WatchModel.HK11_PRO_MAX,
+    val firmwareVersion: String = "SF32LB525",
     val negotiatedMtu: Int = 23,
     val batteryPercent: Int = 0,
+    val steps: Int = 0,
+    val calories: Int = 0,
     val heartRateBpm: Int = 0,
     val spo2Percent: Int = 0,
-    val steps: Int = 0,
+    val bpSystolic: Int = 0,
+    val bpDiastolic: Int = 0,
+    val weatherTempC: Int? = null,
+    val weatherDesc: String = "Tap to sync",
+    val raiseToWake: Boolean = true,
+    val is24HourFormat: Boolean = true,
+    val sedentaryReminder: Boolean = false,
+    val drinkWaterReminder: Boolean = false,
+    val dndEnabled: Boolean = false,
+    val watchfaceUploadProgress: Float? = null,
+    val watchfaceStatus: String = "Select a photo or preset dial",
     val activeWriteCharUuid: String? = null,
     val activeNotifyCharUuid: String? = null,
     val scannedDevices: List<ScannedWatch> = emptyList(),
     val discoveredCharacteristics: List<DiscoveredCharacteristicInfo> = emptyList(),
     val packetLogs: List<PacketLogEntry> = emptyList(),
     val savedWatches: List<SavedWatch> = emptyList(),
+    val alarms: List<WatchAlarm> = emptyList(),
     val autoReconnectEnabled: Boolean = true
 )
 
@@ -80,23 +88,27 @@ private sealed class GattOperation {
 }
 
 @SuppressLint("MissingPermission")
-class BleWatchManager(
-    private val context: Context,
-    private val database: WatchDatabase
-) {
+class BleWatchManager(private val context: Context, private val database: WatchDatabase) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? get() = bluetoothManager.adapter
 
     private val _state = MutableStateFlow(
-        WatchUiState(
-            savedWatches = database.getSavedWatches(),
-            packetLogs = database.getRecentLogs(),
-            batteryPercent = database.getLatestHealth()?.battery ?: 0,
-            heartRateBpm = database.getLatestHealth()?.heartRate ?: 0,
-            spo2Percent = database.getLatestHealth()?.spo2 ?: 0,
-            steps = database.getLatestHealth()?.steps ?: 0
-        )
+        run {
+            val h = database.getLatestHealth()
+            WatchUiState(
+                savedWatches = database.getSavedWatches(),
+                packetLogs = database.getRecentLogs(),
+                alarms = database.getAlarms(),
+                batteryPercent = h?.battery ?: 0,
+                steps = h?.steps ?: 0,
+                calories = h?.calories ?: 0,
+                heartRateBpm = h?.heartRate ?: 0,
+                spo2Percent = h?.spo2 ?: 0,
+                bpSystolic = h?.bpSystolic ?: 0,
+                bpDiastolic = h?.bpDiastolic ?: 0
+            )
+        }
     )
     val state: StateFlow<WatchUiState> = _state.asStateFlow()
 
@@ -107,535 +119,287 @@ class BleWatchManager(
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
     private var lastTargetAddress: String? = null
-
     private val operationQueue = ConcurrentLinkedQueue<GattOperation>()
     @Volatile private var operationInFlight = false
-
     private val scannedMap = linkedMapOf<String, ScannedWatch>()
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device ?: return
-            val name = result.scanRecord?.deviceName ?: device.name ?: "Unnamed BLE Device"
-            val upper = name.uppercase()
-            val isHk = upper.contains("HK12") || upper.contains("HK11") ||
-                upper.contains("HK10") || upper.contains("HK9") ||
-                upper.contains("WATCH") || upper.contains("WEARFIT") || upper.contains("SIFLI")
-
-            val item = ScannedWatch(
-                address = device.address,
-                name = name,
-                rssi = result.rssi,
-                model = WatchModel.detectFromName(name),
-                isLikelyHkWatch = isHk
-            )
-            scannedMap[device.address] = item
-            val sorted = scannedMap.values.sortedWith(
-                compareByDescending<ScannedWatch> { it.isLikelyHkWatch }.thenByDescending { it.rssi }
-            )
+            val name = result.scanRecord?.deviceName ?: device.name ?: return
+            if (name.isBlank()) return
+            val isHk = WatchModel.isLikelyWearFitWatch(name)
+            scannedMap[device.address] = ScannedWatch(device.address, name, result.rssi, WatchModel.detectFromName(name), isHk)
+            val sorted = scannedMap.values.sortedWith(compareByDescending<ScannedWatch> { it.isHkWearFit }.thenByDescending { it.rssi })
             _state.update { it.copy(scannedDevices = sorted) }
         }
-
         override fun onScanFailed(errorCode: Int) {
             isScanning = false
-            _state.update {
-                it.copy(
-                    status = ConnectionStatus.ERROR,
-                    statusMessage = "BLE Scan failed (code $errorCode)"
-                )
-            }
+            _state.update { it.copy(status = ConnectionStatus.ERROR, statusMessage = "BLE Scan failed ($errorCode)") }
         }
     }
 
     fun startScan() {
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null || adapter?.isEnabled != true) {
-            _state.update { it.copy(status = ConnectionStatus.ERROR, statusMessage = "Bluetooth is turned off") }
+            _state.update { it.copy(status = ConnectionStatus.ERROR, statusMessage = "Turn on Bluetooth first") }
             return
         }
         scannedMap.clear()
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        scanner.startScan(null, settings, scanCallback)
+        scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCallback)
         isScanning = true
-        _state.update {
-            it.copy(
-                status = ConnectionStatus.SCANNING,
-                statusMessage = "Scanning for HK11 / HK12 Pro Max...",
-                scannedDevices = emptyList()
-            )
-        }
-        scope.launch {
-            delay(15_000)
-            if (isScanning) stopScan()
-        }
+        _state.update { it.copy(status = ConnectionStatus.SCANNING, statusMessage = "Scanning for HK11 / HK12 Pro Max...", scannedDevices = emptyList()) }
+        scope.launch { delay(15_000); if (isScanning) stopScan() }
     }
 
     fun stopScan() {
         if (!isScanning) return
         runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
         isScanning = false
-        if (_state.value.status == ConnectionStatus.SCANNING) {
-            _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "Scan complete") }
-        }
+        if (_state.value.status == ConnectionStatus.SCANNING) _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "Scan finished") }
     }
 
     fun connect(address: String, displayName: String? = null) {
-        stopScan()
-        reconnectJob?.cancel()
-        lastTargetAddress = address
+        stopScan(); reconnectJob?.cancel(); lastTargetAddress = address
         val device = adapter?.getRemoteDevice(address) ?: return
         val resolvedName = displayName ?: device.name ?: address
-        val model = WatchModel.detectFromName(resolvedName)
-
-        disconnectInternal(clearTarget = false)
-
+        disconnectInternal(false)
         _state.update {
-            it.copy(
-                status = ConnectionStatus.CONNECTING,
-                statusMessage = "Connecting to $resolvedName...",
-                connectedName = resolvedName,
-                connectedAddress = address,
-                connectedModel = model
-            )
+            it.copy(status = ConnectionStatus.CONNECTING, statusMessage = "Connecting to $resolvedName...", connectedName = resolvedName, connectedAddress = address, connectedModel = WatchModel.detectFromName(resolvedName))
         }
         logPacket("INFO", "-", "", "Connecting to $resolvedName ($address)")
-
         activeGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         WatchConnectionService.start(context, resolvedName, address)
     }
 
     fun disconnect() {
-        reconnectJob?.cancel()
-        disconnectInternal(clearTarget = true)
-        WatchConnectionService.stop(context)
-        _state.update {
-            it.copy(
-                status = ConnectionStatus.IDLE,
-                statusMessage = "Disconnected",
-                activeWriteCharUuid = null,
-                activeNotifyCharUuid = null
-            )
-        }
+        reconnectJob?.cancel(); disconnectInternal(true); WatchConnectionService.stop(context)
+        _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "Disconnected", activeWriteCharUuid = null, activeNotifyCharUuid = null) }
     }
 
     private fun disconnectInternal(clearTarget: Boolean) {
         if (clearTarget) lastTargetAddress = null
-        operationQueue.clear()
-        operationInFlight = false
-        activeWriteChar = null
-        activeNotifyChar = null
-        runCatching {
-            activeGatt?.disconnect()
-            activeGatt?.close()
-        }
+        operationQueue.clear(); operationInFlight = false; activeWriteChar = null; activeNotifyChar = null
+        runCatching { activeGatt?.disconnect(); activeGatt?.close() }
         activeGatt = null
     }
 
-    fun setAutoReconnect(enabled: Boolean) {
-        _state.update { it.copy(autoReconnectEnabled = enabled) }
+    fun setAutoReconnect(enabled: Boolean) { _state.update { it.copy(autoReconnectEnabled = enabled) } }
+    fun syncTime() = sendCommand(WearFitProtocol.buildTimeSyncPacket(), "Sync Time")
+    fun requestBattery() = sendCommand(WearFitProtocol.buildRequestBatteryPacket(), "Request Battery")
+    fun syncHealth() = sendCommand(WearFitProtocol.buildSyncHealthPacket(), "Sync Steps & Health")
+    fun findWatch() = sendCommand(WearFitProtocol.buildFindWatchPacket(), "Find Watch")
+    fun measureHeartRate() = sendCommand(WearFitProtocol.buildMeasureHeartRatePacket(true), "Measure HR")
+    fun measureSpo2() = sendCommand(WearFitProtocol.buildMeasureSpo2Packet(true), "Measure SpO2")
+    fun measureBloodPressure() = sendCommand(WearFitProtocol.buildMeasureBloodPressurePacket(true), "Measure BP")
+    fun enterRemoteCamera(enter: Boolean) = sendCommand(WearFitProtocol.buildCameraModePacket(enter), if (enter) "Camera Open" else "Camera Close")
+    fun setRaiseToWake(enabled: Boolean) { _state.update { it.copy(raiseToWake = enabled) }; sendCommand(WearFitProtocol.buildRaiseToWakePacket(enabled), "Raise-to-Wake=$enabled") }
+    fun set24HourFormat(is24h: Boolean) { _state.update { it.copy(is24HourFormat = is24h) }; sendCommand(WearFitProtocol.buildTimeFormatPacket(is24h), if (is24h) "24h" else "12h") }
+    fun setSedentaryReminder(enabled: Boolean) { _state.update { it.copy(sedentaryReminder = enabled) }; sendCommand(WearFitProtocol.buildSedentaryReminderPacket(enabled), "Sedentary=$enabled") }
+    fun setDrinkWaterReminder(enabled: Boolean) { _state.update { it.copy(drinkWaterReminder = enabled) }; sendCommand(WearFitProtocol.buildDrinkWaterPacket(enabled), "DrinkWater=$enabled") }
+    fun setDnd(enabled: Boolean) { _state.update { it.copy(dndEnabled = enabled) }; sendCommand(WearFitProtocol.buildDndPacket(enabled), "DND=$enabled") }
+
+    fun toggleAlarm(alarm: WatchAlarm, enabled: Boolean) {
+        val updated = alarm.copy(enabled = enabled)
+        database.updateAlarm(updated)
+        _state.update { it.copy(alarms = database.getAlarms()) }
+        sendCommand(WearFitProtocol.buildAlarmPacket(updated.id, updated.enabled, updated.hour, updated.minute), "Alarm #${updated.id}")
     }
 
-    fun selectWriteCharacteristic(uuidString: String) {
-        val gatt = activeGatt ?: return
-        val target = gatt.services.flatMap { it.characteristics }
-            .firstOrNull { it.uuid.toString().equals(uuidString, ignoreCase = true) }
-        if (target != null) {
-            activeWriteChar = target
-            _state.update { it.copy(activeWriteCharUuid = target.uuid.toString()) }
-            logPacket("INFO", target.uuid.toString(), "", "Selected active TX characteristic")
+    fun pushContact(name: String, phone: String) {
+        val mtu = (_state.value.negotiatedMtu - 3).coerceAtLeast(20)
+        WearFitProtocol.buildContactPushPackets(name, phone, mtu).forEachIndexed { idx, chunk -> sendCommand(chunk, "Contact $name (${idx + 1})") }
+    }
+
+    fun syncWeatherNow() {
+        scope.launch {
+            _state.update { it.copy(weatherDesc = "Updating...") }
+            WeatherRepository.fetchCurrentWeather().fold(
+                onSuccess = { w ->
+                    _state.update { it.copy(weatherTempC = w.temperatureC, weatherDesc = w.description) }
+                    sendCommand(WearFitProtocol.buildWeatherPacket(w.temperatureC, w.conditionCode), "Weather ${w.temperatureC}°C")
+                },
+                onFailure = { _state.update { it.copy(weatherDesc = "Offline") } }
+            )
         }
-    }
-
-    fun syncTime() {
-        sendCommand(WearFitProtocol.buildTimeSyncPacket(), "Sync Time")
-    }
-
-    fun findWatch() {
-        sendCommand(WearFitProtocol.buildFindWatchPacket(), "Find Watch")
-    }
-
-    fun measureHeartRate() {
-        sendCommand(WearFitProtocol.buildMeasureHeartRatePacket(true), "Measure HR")
-    }
-
-    fun syncHealth() {
-        sendCommand(WearFitProtocol.buildSyncHealthPacket(), "Sync Health")
-    }
-
-    fun pushWeather(tempC: Int, conditionCode: Int) {
-        sendCommand(WearFitProtocol.buildWeatherPacket(tempC, conditionCode), "Weather ${tempC}°C")
     }
 
     fun pushNotification(packageName: String, title: String, body: String) {
         val appId = WearFitProtocol.mapPackageToAppId(packageName)
         val mtuLimit = (_state.value.negotiatedMtu - 3).coerceAtLeast(20)
-        val packets = WearFitProtocol.buildNotificationPackets(appId, title, body, mtuLimit)
-        packets.forEachIndexed { idx, chunk ->
-            sendCommand(chunk, "Notif (${idx + 1}/${packets.size}): $title")
+        WearFitProtocol.buildNotificationPackets(appId, title, body, mtuLimit).forEachIndexed { idx, chunk -> sendCommand(chunk, "Alert ${idx + 1}: $title") }
+    }
+
+    fun uploadCustomWatchface(bitmap: Bitmap) {
+        if (activeWriteChar == null) { _state.update { it.copy(watchfaceStatus = "Connect HK11/HK12 Pro Max first") }; return }
+        scope.launch {
+            _state.update { it.copy(watchfaceUploadProgress = 0.02f, watchfaceStatus = "Encoding RGB565 dial...") }
+            val rgb565 = WearFitProtocol.convertBitmapToRgb565(bitmap, 240, 284)
+            sendCommand(WearFitProtocol.buildWatchfaceHeaderPacket(rgb565.size, 240, 284), "Watchface Header (${rgb565.size} B)")
+            val chunkSize = (_state.value.negotiatedMtu - 3).coerceIn(20, 480)
+            val totalChunks = (rgb565.size + chunkSize - 1) / chunkSize
+            var offset = 0; var sent = 0
+            while (offset < rgb565.size) {
+                val end = (offset + chunkSize).coerceAtMost(rgb565.size)
+                val slice = rgb565.copyOfRange(offset, end)
+                activeWriteChar?.let { enqueue(GattOperation.WriteChar(it, slice, "Dial Chunk ${sent + 1}/$totalChunks")) }
+                offset = end; sent++
+                if (sent % 10 == 0 || sent == totalChunks) {
+                    _state.update { it.copy(watchfaceUploadProgress = sent.toFloat() / totalChunks.toFloat(), watchfaceStatus = "Streaming dial ${(sent * 100) / totalChunks}%...") }
+                    delay(18)
+                }
+            }
+            _state.update { it.copy(watchfaceUploadProgress = null, watchfaceStatus = "Dial stream sent ($totalChunks chunks)") }
         }
     }
 
-    fun sendRawHex(hex: String, customCharUuid: String? = null): Boolean {
+    fun sendRawHex(hex: String): Boolean {
         val bytes = WearFitProtocol.parseHexString(hex) ?: return false
-        val char = if (!customCharUuid.isNullOrBlank()) {
-            activeGatt?.services?.flatMap { it.characteristics }
-                ?.firstOrNull { it.uuid.toString().equals(customCharUuid, ignoreCase = true) }
-        } else {
-            activeWriteChar
-        } ?: return false
+        val char = activeWriteChar ?: return false
         enqueue(GattOperation.WriteChar(char, bytes, "Raw Hex"))
         return true
     }
 
-    private fun sendCommand(payload: ByteArray, note: String) {
-        val char = activeWriteChar
-        if (char == null) {
-            logPacket("INFO", "-", WearFitProtocol.toHexString(payload), "No active TX characteristic yet")
-            return
-        }
-        enqueue(GattOperation.WriteChar(char, payload, note))
-    }
-
-    private fun enqueue(op: GattOperation) {
-        operationQueue.add(op)
-        drainQueue()
-    }
+    private fun sendCommand(payload: ByteArray, note: String) { val char = activeWriteChar ?: return; enqueue(GattOperation.WriteChar(char, payload, note)) }
+    private fun enqueue(op: GattOperation) { operationQueue.add(op); drainQueue() }
 
     private fun drainQueue() {
         if (operationInFlight) return
         val gatt = activeGatt ?: return
         val next = operationQueue.poll() ?: return
         operationInFlight = true
-
         when (next) {
-            is GattOperation.ReadChar -> {
-                if (!gatt.readCharacteristic(next.char)) {
-                    operationInFlight = false
-                    drainQueue()
-                }
-            }
+            is GattOperation.ReadChar -> if (!gatt.readCharacteristic(next.char)) { operationInFlight = false; drainQueue() }
             is GattOperation.WriteChar -> {
-                val writeType = if ((next.char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                } else {
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                }
-                logPacket("TX", next.char.uuid.toString(), WearFitProtocol.toHexString(next.payload), next.note)
-                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeCharacteristic(next.char, next.payload, writeType) == BluetoothGatt.GATT_SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    next.char.writeType = writeType
-                    @Suppress("DEPRECATION")
-                    next.char.value = next.payload
-                    @Suppress("DEPRECATION")
-                    gatt.writeCharacteristic(next.char)
-                }
-                if (!ok) {
-                    operationInFlight = false
-                    drainQueue()
-                }
+                val writeType = if ((next.char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                if (!next.note.startsWith("Dial Chunk")) logPacket("TX", next.char.uuid.toString(), WearFitProtocol.toHexString(next.payload), next.note)
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) gatt.writeCharacteristic(next.char, next.payload, writeType) == BluetoothGatt.GATT_SUCCESS
+                else { @Suppress("DEPRECATION") next.char.writeType = writeType; @Suppress("DEPRECATION") next.char.value = next.payload; @Suppress("DEPRECATION") gatt.writeCharacteristic(next.char) }
+                if (!ok) { operationInFlight = false; drainQueue() }
             }
             is GattOperation.EnableNotify -> {
                 gatt.setCharacteristicNotification(next.char, true)
                 val cccd = next.char.getDescriptor(KnownGattUuids.CCCD)
-                if (cccd == null) {
-                    operationInFlight = false
-                    drainQueue()
-                    return
-                }
-                val value = if ((next.char.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
-                    BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-                } else {
-                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                }
-                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeDescriptor(cccd, value) == BluetoothGatt.GATT_SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    cccd.value = value
-                    @Suppress("DEPRECATION")
-                    gatt.writeDescriptor(cccd)
-                }
-                if (!ok) {
-                    operationInFlight = false
-                    drainQueue()
-                }
+                if (cccd == null) { operationInFlight = false; drainQueue(); return }
+                val value = if ((next.char.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) gatt.writeDescriptor(cccd, value) == BluetoothGatt.GATT_SUCCESS
+                else { @Suppress("DEPRECATION") cccd.value = value; @Suppress("DEPRECATION") gatt.writeDescriptor(cccd) }
+                if (!ok) { operationInFlight = false; drainQueue() }
             }
         }
     }
 
-    private fun finishOperation() {
-        operationInFlight = false
-        drainQueue()
+    private fun finishOperation() { operationInFlight = false; drainQueue() }
+
+    private fun triggerFindPhoneAlert() {
+        scope.launch(Dispatchers.Main) {
+            runCatching {
+                val ringtone = RingtoneManager.getRingtone(context, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
+                ringtone?.play()
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                else { @Suppress("DEPRECATION") context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator }
+                vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 400, 200, 400, 200, 400), -1))
+                delay(4500); ringtone?.stop()
+            }
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                 reconnectAttempt = 0
-                _state.update {
-                    it.copy(
-                        status = ConnectionStatus.DISCOVERING,
-                        statusMessage = "Connected! Negotiating MTU & discovering GATT..."
-                    )
-                }
-                logPacket("INFO", "-", "", "GATT Connected -> Requesting MTU 512")
-                if (!gatt.requestMtu(512)) {
-                    gatt.discoverServices()
-                }
+                _state.update { it.copy(status = ConnectionStatus.DISCOVERING, statusMessage = "Connected • Negotiating MTU...") }
+                if (!gatt.requestMtu(512)) gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                logPacket("INFO", "-", "", "GATT Disconnected (status=$status)")
-                operationQueue.clear()
-                operationInFlight = false
-                if (_state.value.autoReconnectEnabled && lastTargetAddress != null) {
-                    scheduleReconnect()
-                } else {
-                    _state.update {
-                        it.copy(status = ConnectionStatus.IDLE, statusMessage = "Disconnected")
-                    }
-                }
+                operationQueue.clear(); operationInFlight = false
+                if (_state.value.autoReconnectEnabled && lastTargetAddress != null) scheduleReconnect()
+                else _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "Disconnected") }
             }
         }
-
-        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            _state.update { it.copy(negotiatedMtu = mtu) }
-            logPacket("INFO", "-", "", "MTU negotiated: $mtu bytes (status=$status)")
-            gatt.discoverServices()
-        }
-
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) { _state.update { it.copy(negotiatedMtu = mtu) }; gatt.discoverServices() }
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                _state.update { it.copy(status = ConnectionStatus.ERROR, statusMessage = "Service discovery failed ($status)") }
-                return
-            }
-
+            if (status != BluetoothGatt.GATT_SUCCESS) { _state.update { it.copy(status = ConnectionStatus.ERROR, statusMessage = "Discovery failed ($status)") }; return }
             val discovered = mutableListOf<DiscoveredCharacteristicInfo>()
-            var bestWrite: BluetoothGattCharacteristic? = null
-            var bestNotify: BluetoothGattCharacteristic? = null
-            var batteryChar: BluetoothGattCharacteristic? = null
-
+            var bestWrite: BluetoothGattCharacteristic? = null; var bestNotify: BluetoothGattCharacteristic? = null; var batteryChar: BluetoothGattCharacteristic? = null
             for (service in gatt.services) {
                 val sUuid = service.uuid.toString().lowercase()
                 for (c in service.characteristics) {
-                    val cUuid = c.uuid.toString().lowercase()
-                    val props = c.properties
+                    val cUuid = c.uuid.toString().lowercase(); val props = c.properties
                     val canRead = (props and BluetoothGattCharacteristic.PROPERTY_READ) != 0
                     val canWrite = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
                     val canWriteNR = (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
                     val canNotify = (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
                     val canIndicate = (props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-
-                    discovered.add(
-                        DiscoveredCharacteristicInfo(
-                            serviceUuid = service.uuid.toString(),
-                            charUuid = c.uuid.toString(),
-                            canRead = canRead,
-                            canWrite = canWrite,
-                            canWriteNoResponse = canWriteNR,
-                            canNotify = canNotify,
-                            canIndicate = canIndicate
-                        )
-                    )
-
+                    discovered.add(DiscoveredCharacteristicInfo(service.uuid.toString(), c.uuid.toString(), canRead, canWrite, canWriteNR, canNotify, canIndicate))
                     if (c.uuid == KnownGattUuids.BATTERY_LEVEL_CHAR) batteryChar = c
-
-                    // Priority 1: Exact Nordic UART or WearFit 33F3/33F4
-                    if (c.uuid == KnownGattUuids.NORDIC_UART_WRITE || cUuid.contains(KnownGattUuids.WEARFIT_VENDOR_WRITE_SHORT)) {
-                        bestWrite = c
-                    }
-                    if (c.uuid == KnownGattUuids.NORDIC_UART_NOTIFY || cUuid.contains(KnownGattUuids.WEARFIT_VENDOR_NOTIFY_SHORT)) {
-                        bestNotify = c
-                    }
-                    // Priority 2: Any writable / notifiable characteristic under vendor service
-                    val isVendorService = sUuid.contains(KnownGattUuids.VENDOR_FEE7_SHORT) ||
-                        sUuid.contains(KnownGattUuids.VENDOR_FFF0_SHORT) ||
-                        sUuid.contains(KnownGattUuids.VENDOR_0001_SHORT) ||
-                        !sUuid.startsWith("000018")
-                    if (isVendorService && bestWrite == null && (canWrite || canWriteNR)) {
-                        bestWrite = c
-                    }
-                    if (isVendorService && bestNotify == null && (canNotify || canIndicate)) {
-                        bestNotify = c
+                    if (c.uuid == KnownGattUuids.NORDIC_UART_WRITE || cUuid.contains(KnownGattUuids.WEARFIT_VENDOR_WRITE_SHORT)) bestWrite = c
+                    if (c.uuid == KnownGattUuids.NORDIC_UART_NOTIFY || cUuid.contains(KnownGattUuids.WEARFIT_VENDOR_NOTIFY_SHORT)) bestNotify = c
+                    if (!sUuid.startsWith("000018")) {
+                        if (bestWrite == null && (canWrite || canWriteNR)) bestWrite = c
+                        if (bestNotify == null && (canNotify || canIndicate)) bestNotify = c
                     }
                 }
             }
-
-            activeWriteChar = bestWrite
-            activeNotifyChar = bestNotify
-
-            val addr = gatt.device.address
-            val name = _state.value.connectedName ?: gatt.device.name ?: addr
-            database.upsertWatch(
-                SavedWatch(
-                    address = addr,
-                    name = name,
-                    modelTag = _state.value.connectedModel.displayName,
-                    writeCharUuid = bestWrite?.uuid?.toString(),
-                    notifyCharUuid = bestNotify?.uuid?.toString(),
-                    lastConnectedMs = System.currentTimeMillis()
-                )
-            )
-
-            _state.update {
-                it.copy(
-                    status = ConnectionStatus.READY,
-                    statusMessage = "Connected • ${discovered.size} GATT chars mapped",
-                    discoveredCharacteristics = discovered,
-                    activeWriteCharUuid = bestWrite?.uuid?.toString(),
-                    activeNotifyCharUuid = bestNotify?.uuid?.toString(),
-                    savedWatches = database.getSavedWatches()
-                )
-            }
-
-            logPacket(
-                "INFO",
-                "-",
-                "",
-                "Mapped ${discovered.size} chars | TX=${bestWrite?.uuid?.toString()?.take(8)} | RX=${bestNotify?.uuid?.toString()?.take(8)}"
-            )
-
-            // Subscribe to notify channel & read battery + sync time automatically
+            activeWriteChar = bestWrite; activeNotifyChar = bestNotify
+            val addr = gatt.device.address; val name = _state.value.connectedName ?: gatt.device.name ?: addr
+            database.upsertWatch(SavedWatch(addr, name, _state.value.connectedModel.displayName, bestWrite?.uuid?.toString(), bestNotify?.uuid?.toString(), System.currentTimeMillis()))
+            _state.update { it.copy(status = ConnectionStatus.READY, statusMessage = "Connected • Ready", discoveredCharacteristics = discovered, activeWriteCharUuid = bestWrite?.uuid?.toString(), activeNotifyCharUuid = bestNotify?.uuid?.toString(), savedWatches = database.getSavedWatches()) }
             bestNotify?.let { enqueue(GattOperation.EnableNotify(it)) }
-            batteryChar?.let {
-                enqueue(GattOperation.ReadChar(it))
-                if ((it.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-                    enqueue(GattOperation.EnableNotify(it))
-                }
-            }
-            syncTime()
+            batteryChar?.let { enqueue(GattOperation.ReadChar(it)) }
+            syncTime(); requestBattery(); syncHealth(); syncWeatherNow()
         }
-
-        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            finishOperation()
-        }
-
-        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            logPacket("INFO", descriptor.characteristic.uuid.toString(), "", "CCCD Notify enabled (status=$status)")
-            finishOperation()
-        }
-
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) { finishOperation() }
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) { finishOperation() }
         @Deprecated("Deprecated in API 33")
-        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            @Suppress("DEPRECATION")
-            handleIncoming(characteristic.uuid, characteristic.value ?: byteArrayOf())
-            finishOperation()
-        }
-
-        override fun onCharacteristicRead(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int
-        ) {
-            handleIncoming(characteristic.uuid, value)
-            finishOperation()
-        }
-
+        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) { @Suppress("DEPRECATION") handleIncoming(characteristic.uuid, characteristic.value ?: byteArrayOf()); finishOperation() }
+        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) { handleIncoming(characteristic.uuid, value); finishOperation() }
         @Deprecated("Deprecated in API 33")
-        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            @Suppress("DEPRECATION")
-            handleIncoming(characteristic.uuid, characteristic.value ?: byteArrayOf())
-        }
-
-        override fun onCharacteristicChanged(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray
-        ) {
-            handleIncoming(characteristic.uuid, value)
-        }
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) { @Suppress("DEPRECATION") handleIncoming(characteristic.uuid, characteristic.value ?: byteArrayOf()) }
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) { handleIncoming(characteristic.uuid, value) }
     }
 
     private fun handleIncoming(uuid: UUID, bytes: ByteArray) {
         val hex = WearFitProtocol.toHexString(bytes)
         val parsed = WearFitProtocol.parseIncomingPacket(uuid.toString(), bytes)
         logPacket("RX", uuid.toString(), hex, parsed.note ?: "RX")
-
+        if (parsed.findPhoneTriggered) triggerFindPhoneAlert()
         _state.update { cur ->
             val newBat = parsed.batteryPercent ?: cur.batteryPercent
             val newHr = parsed.heartRateBpm ?: cur.heartRateBpm
             val newSpo2 = parsed.spo2Percent ?: cur.spo2Percent
             val newSteps = parsed.steps ?: cur.steps
-            if (parsed.batteryPercent != null || parsed.heartRateBpm != null || parsed.steps != null) {
-                cur.connectedAddress?.let { addr ->
-                    database.insertHealthSnapshot(
-                        HealthSnapshot(
-                            watchAddress = addr,
-                            steps = newSteps,
-                            heartRate = newHr,
-                            spo2 = newSpo2,
-                            battery = newBat
-                        )
-                    )
-                }
+            val newKcal = parsed.calories ?: cur.calories
+            val newSys = parsed.bpSystolic ?: cur.bpSystolic
+            val newDia = parsed.bpDiastolic ?: cur.bpDiastolic
+            val newFw = parsed.firmwareVersion ?: cur.firmwareVersion
+            if (parsed.batteryPercent != null || parsed.heartRateBpm != null || parsed.steps != null || parsed.spo2Percent != null) {
+                cur.connectedAddress?.let { addr -> database.insertHealthSnapshot(HealthSnapshot(watchAddress = addr, steps = newSteps, calories = newKcal, heartRate = newHr, spo2 = newSpo2, bpSystolic = newSys, bpDiastolic = newDia, battery = newBat)) }
             }
-            cur.copy(
-                batteryPercent = newBat,
-                heartRateBpm = newHr,
-                spo2Percent = newSpo2,
-                steps = newSteps
-            )
+            cur.copy(batteryPercent = newBat, steps = newSteps, calories = newKcal, heartRateBpm = newHr, spo2Percent = newSpo2, bpSystolic = newSys, bpDiastolic = newDia, firmwareVersion = newFw)
         }
     }
 
     private fun scheduleReconnect() {
-        reconnectJob?.cancel()
-        val target = lastTargetAddress ?: return
-        val backoffSeconds = listOf(2L, 4L, 8L, 15L, 30L)[reconnectAttempt.coerceAtMost(4)]
-        reconnectAttempt++
-        _state.update {
-            it.copy(
-                status = ConnectionStatus.RECONNECTING,
-                statusMessage = "Reconnecting in ${backoffSeconds}s (attempt #$reconnectAttempt)..."
-            )
-        }
-        reconnectJob = scope.launch {
-            delay(backoffSeconds * 1000)
-            connect(target, _state.value.connectedName)
-        }
+        reconnectJob?.cancel(); val target = lastTargetAddress ?: return
+        val backoff = listOf(2L, 4L, 8L, 15L, 30L)[reconnectAttempt.coerceAtMost(4)]; reconnectAttempt++
+        _state.update { it.copy(status = ConnectionStatus.RECONNECTING, statusMessage = "Reconnecting in ${backoff}s...") }
+        reconnectJob = scope.launch { delay(backoff * 1000); connect(target, _state.value.connectedName) }
     }
 
     fun exportDiagnosticsReport(): String {
         val s = _state.value
         return buildString {
-            appendLine("=== ChronoGlass HK Watch BLE Diagnostics ===")
-            appendLine("Watch: ${s.connectedName} (${s.connectedAddress}) [${s.connectedModel.displayName}]")
-            appendLine("MTU: ${s.negotiatedMtu} | TX: ${s.activeWriteCharUuid} | RX: ${s.activeNotifyCharUuid}")
-            appendLine()
-            appendLine("--- Discovered GATT Characteristics (${s.discoveredCharacteristics.size}) ---")
-            s.discoveredCharacteristics.forEach { c ->
-                val flags = buildList {
-                    if (c.canRead) add("R")
-                    if (c.canWrite) add("W")
-                    if (c.canWriteNoResponse) add("WNR")
-                    if (c.canNotify) add("N")
-                    if (c.canIndicate) add("I")
-                }.joinToString(",")
-                appendLine("SVC=${c.serviceUuid} | CHR=${c.charUuid} [$flags]")
-            }
-            appendLine()
-            appendLine("--- Recent Packet Logs (${s.packetLogs.size}) ---")
-            s.packetLogs.take(60).forEach { log ->
-                appendLine("[${log.direction}] ${log.charUuid.take(8)} | ${log.hexPayload} | ${log.note}")
-            }
+            appendLine("=== ChronoGlass v2.0 BLE Diagnostics ===")
+            appendLine("Watch: ${s.connectedName} (${s.connectedAddress}) FW=${s.firmwareVersion} MTU=${s.negotiatedMtu}")
+            appendLine("TX=${s.activeWriteCharUuid} | RX=${s.activeNotifyCharUuid}")
+            s.discoveredCharacteristics.forEach { appendLine("SVC=${it.serviceUuid} | CHR=${it.charUuid}") }
+            s.packetLogs.take(50).forEach { appendLine("[${it.direction}] ${it.charUuid.take(8)} | ${it.hexPayload} | ${it.note}") }
         }
     }
 
-    fun clearLogs() {
-        database.clearLogs()
-        _state.update { it.copy(packetLogs = emptyList()) }
-    }
-
+    fun clearLogs() { database.clearLogs(); _state.update { it.copy(packetLogs = emptyList()) } }
     private fun logPacket(direction: String, charUuid: String, hex: String, note: String) {
-        val entry = PacketLogEntry(
-            direction = direction,
-            charUuid = charUuid,
-            hexPayload = hex,
-            note = note
-        )
+        val entry = PacketLogEntry(direction = direction, charUuid = charUuid, hexPayload = hex, note = note)
         database.insertPacketLog(entry)
         _state.update { it.copy(packetLogs = listOf(entry) + it.packetLogs.take(119)) }
     }

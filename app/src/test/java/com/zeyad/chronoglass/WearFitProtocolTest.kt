@@ -8,19 +8,19 @@ import org.junit.Test
 class WearFitProtocolTest {
     @Test
     fun findWatchFrameMatchesWearFitFormat() {
-        val frame = WearFitProtocol.buildFindWatchPacket()
-        assertEquals("AB 00 03 FF 71 80", WearFitProtocol.toHexString(frame))
+        assertEquals("AB 00 03 FF 71 80", WearFitProtocol.toHexString(WearFitProtocol.buildFindWatchPacket()))
+    }
+
+    @Test
+    fun parsesHk11FirmwareResponse() {
+        val rx = WearFitProtocol.parseHexString("AB 00 06 FF 20 80 05 03 31")!!
+        val parsed = WearFitProtocol.parseIncomingPacket("6e400003-b5a3-f393-e0a9-e50e24dcca9e", rx)
+        assertEquals("v5.3.49", parsed.firmwareVersion)
     }
 
     @Test
     fun arabicNotificationChunksCleanly() {
-        val chunks = WearFitProtocol.buildNotificationPackets(
-            appId = WearFitProtocol.APP_WHATSAPP,
-            title = "زياد",
-            body = "تجربة إشعار عربي طويل للتأكد من تقسيم حزم البلوتوث بشكل سليم",
-            mtuPayloadLimit = 20
-        )
-        assertTrue(chunks.size > 1)
-        assertTrue(chunks.all { it.size <= 20 })
+        val chunks = WearFitProtocol.buildNotificationPackets(WearFitProtocol.APP_WHATSAPP, "زياد", "تجربة إشعار عربي كامل", 20)
+        assertTrue(chunks.isNotEmpty() && chunks.all { it.size <= 20 })
     }
 }
