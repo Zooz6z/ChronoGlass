@@ -33,19 +33,22 @@ import com.zeyad.chronoglass.ble.BleWatchManager
 import com.zeyad.chronoglass.ble.ConnectionStatus
 import com.zeyad.chronoglass.ble.WatchUiState
 import com.zeyad.chronoglass.ui.components.ActivityRingsCanvas
+import com.zeyad.chronoglass.ui.components.ChronoGlassBrandMark
 import com.zeyad.chronoglass.ui.components.LiquidGlassCard
+import com.zeyad.chronoglass.ui.i18n.AppStrings
 import com.zeyad.chronoglass.ui.theme.ActiveCoral
 import com.zeyad.chronoglass.ui.theme.OceanCyan
 import com.zeyad.chronoglass.ui.theme.SolarAmber
 import com.zeyad.chronoglass.ui.theme.VitalityEmerald
 import dev.chrisbanes.haze.HazeState
+import java.util.Locale
 
 @Composable
 fun HealthHomeScreen(
-    state: WatchUiState, bleManager: BleWatchManager, hazeState: HazeState,
+    state: WatchUiState, strings: AppStrings, bleManager: BleWatchManager, hazeState: HazeState,
     darkTheme: Boolean, onToggleTheme: () -> Unit, onGoToWatch: () -> Unit
 ) {
-    val distanceKm = String.format("%.2f", state.steps * 0.00075f)
+    val distanceKm = String.format(Locale.US, "%.2f", state.steps * 0.00075f)
     val estKcal = if (state.calories > 0) state.calories else (state.steps * 0.04f).toInt()
 
     LazyColumn(
@@ -55,30 +58,33 @@ fun HealthHomeScreen(
     ) {
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column {
-                    Text("ChronoGlass", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
-                    Text(
-                        if (state.status == ConnectionStatus.READY) "${state.connectedName} • ${state.batteryPercent}% Battery"
-                        else "Tap Watch tab to pair HK11 / HK12 Pro Max",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ChronoGlassBrandMark()
+                    Column {
+                        Text(strings.appTitle, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
+                        Text(
+                            if (state.status == ConnectionStatus.READY) "${state.connectedName} • ${state.batteryPercent}%"
+                            else strings.watchSubtitle,
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 IconButton(onClick = onToggleTheme) {
-                    Icon(if (darkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode, "Toggle Theme", tint = MaterialTheme.colorScheme.onBackground)
+                    Icon(if (darkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode, "Theme", tint = MaterialTheme.colorScheme.onBackground)
                 }
             }
         }
         item {
             LiquidGlassCard(hazeState, darkTheme, Modifier.fillMaxWidth()) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    ActivityRingsCanvas(state.steps / 8000f, estKcal / 400f, (state.steps * 0.00075f) / 6f)
-                    Column(modifier = Modifier.weight(1f).padding(start = 18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        RingStatLine("Steps", "${state.steps} / 8,000", ActiveCoral)
-                        RingStatLine("Calories", "$estKcal kcal", VitalityEmerald)
-                        RingStatLine("Distance", "$distanceKm km", OceanCyan)
+                    ActivityRingsCanvas(state.steps / 10000f, estKcal / 500f, (state.steps * 0.00075f) / 6f)
+                    Column(modifier = Modifier.weight(1f).padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RingStatLine(strings.steps, "${state.steps} / 10,000", ActiveCoral)
+                        RingStatLine(strings.calories, "$estKcal kcal", VitalityEmerald)
+                        RingStatLine(strings.distance, "$distanceKm km", OceanCyan)
                         FilledTonalButton(onClick = { if (state.status == ConnectionStatus.READY) { bleManager.syncHealth(); bleManager.requestBattery() } else onGoToWatch() }) {
                             Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.padding(3.dp))
-                            Text(if (state.status == ConnectionStatus.READY) "Sync Now" else "Connect Watch")
+                            Text(if (state.status == ConnectionStatus.READY) strings.syncNow else strings.connectWatch)
                         }
                     }
                 }
@@ -86,14 +92,14 @@ fun HealthHomeScreen(
         }
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                HealthMetricCard(hazeState, darkTheme, "Heart Rate", if (state.heartRateBpm > 0) "${state.heartRateBpm} bpm" else "-- bpm", ActiveCoral, Icons.Rounded.Favorite, "Measure", { bleManager.measureHeartRate() }, Modifier.weight(1f))
-                HealthMetricCard(hazeState, darkTheme, "Blood Oxygen", if (state.spo2Percent > 0) "${state.spo2Percent}%" else "--%", OceanCyan, Icons.Rounded.Air, "Measure", { bleManager.measureSpo2() }, Modifier.weight(1f))
+                HealthMetricCard(hazeState, darkTheme, strings.heartRate, if (state.heartRateBpm > 0) "${state.heartRateBpm} bpm" else "-- bpm", ActiveCoral, Icons.Rounded.Favorite, strings.measure, { bleManager.measureHeartRate() }, Modifier.weight(1f))
+                HealthMetricCard(hazeState, darkTheme, strings.bloodOxygen, if (state.spo2Percent > 0) "${state.spo2Percent}%" else "--%", OceanCyan, Icons.Rounded.Air, strings.measure, { bleManager.measureSpo2() }, Modifier.weight(1f))
             }
         }
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                HealthMetricCard(hazeState, darkTheme, "Blood Pressure", if (state.bpSystolic > 0) "${state.bpSystolic}/${state.bpDiastolic}" else "--/--", SolarAmber, Icons.Rounded.MonitorHeart, "Measure", { bleManager.measureBloodPressure() }, Modifier.weight(1f))
-                HealthMetricCard(hazeState, darkTheme, "Watch Weather", state.weatherTempC?.let { "${it}°C" } ?: "--°C", VitalityEmerald, Icons.Rounded.Cloud, "Sync", { bleManager.syncWeatherNow() }, Modifier.weight(1f))
+                HealthMetricCard(hazeState, darkTheme, strings.bloodPressure, if (state.bpSystolic > 0) "${state.bpSystolic}/${state.bpDiastolic}" else "--/--", SolarAmber, Icons.Rounded.MonitorHeart, strings.measure, { bleManager.measureBloodPressure() }, Modifier.weight(1f))
+                HealthMetricCard(hazeState, darkTheme, strings.weather, state.weatherTempC?.let { "${it}°C" } ?: "--°C", VitalityEmerald, Icons.Rounded.Cloud, strings.sync, { bleManager.syncWeatherNow() }, Modifier.weight(1f))
             }
         }
     }

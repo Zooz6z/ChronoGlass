@@ -37,10 +37,15 @@ import androidx.compose.ui.unit.dp
 import com.zeyad.chronoglass.ble.BleWatchManager
 import com.zeyad.chronoglass.ble.WatchUiState
 import com.zeyad.chronoglass.ui.components.LiquidGlassCard
+import com.zeyad.chronoglass.ui.i18n.AppStrings
 import dev.chrisbanes.haze.HazeState
 
 @Composable
-fun SettingsScreen(state: WatchUiState, bleManager: BleWatchManager, hazeState: HazeState, darkTheme: Boolean, onToggleTheme: (Boolean) -> Unit) {
+fun SettingsScreen(
+    state: WatchUiState, strings: AppStrings, bleManager: BleWatchManager, hazeState: HazeState,
+    darkTheme: Boolean, onToggleTheme: (Boolean) -> Unit,
+    isArabic: Boolean, onToggleArabic: (Boolean) -> Unit
+) {
     val context = LocalContext.current
     var showGattLab by remember { mutableStateOf(false) }
     var hexInput by remember { mutableStateOf("AB 00 03 FF 71 80") }
@@ -50,34 +55,24 @@ fun SettingsScreen(state: WatchUiState, bleManager: BleWatchManager, hazeState: 
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 52.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item { Text("Settings", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground) }
+        item { Text(strings.settingsTitle, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground) }
         item {
             LiquidGlassCard(hazeState, darkTheme, Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Obsidian Dark Mode", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                            Text("Off = Frosted Ceramic Light • On = Obsidian Titanium Dark", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Switch(checked = darkTheme, onCheckedChange = onToggleTheme)
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Smart Auto-Reconnect", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                            Text("Auto-reconnects when HK11 / HK12 returns in range", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Switch(checked = state.autoReconnectEnabled, onCheckedChange = { bleManager.setAutoReconnect(it) })
-                    }
+                    SettingsSwitchRow(strings.arabicLanguage, strings.arabicLanguageSub, isArabic, onToggleArabic)
+                    SettingsSwitchRow(strings.darkMode, strings.darkModeSub, darkTheme, onToggleTheme)
+                    SettingsSwitchRow(strings.autoSync, strings.autoSyncSub, state.autoSyncEnabled) { bleManager.setAutoSyncEnabled(it) }
+                    SettingsSwitchRow(strings.autoReconnect, strings.autoReconnectSub, state.autoReconnectEnabled) { bleManager.setAutoReconnect(it) }
                 }
             }
         }
         item {
             LiquidGlassCard(hazeState, darkTheme, Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("System & Bluetooth Calling", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+                    Text(strings.systemBt, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        FilledTonalButton(onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:${context.packageName}") }) } }, modifier = Modifier.weight(1f)) { Text("Battery Fix") }
-                        FilledTonalButton(onClick = { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }, modifier = Modifier.weight(1f)) { Text("Call Audio BT") }
+                        FilledTonalButton(onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:${context.packageName}") }) } }, modifier = Modifier.weight(1f)) { Text(strings.batteryFix) }
+                        FilledTonalButton(onClick = { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }, modifier = Modifier.weight(1f)) { Text(strings.callAudioBt) }
                     }
                 }
             }
@@ -85,24 +80,18 @@ fun SettingsScreen(state: WatchUiState, bleManager: BleWatchManager, hazeState: 
         item {
             LiquidGlassCard(hazeState, darkTheme, Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Developer BLE GATT Lab", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                            Text("Send raw WearFit hex frames & copy GATT diagnostics", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Switch(checked = showGattLab, onCheckedChange = { showGattLab = it })
-                    }
+                    SettingsSwitchRow(strings.gattLab, strings.gattLabSub, showGattLab) { showGattLab = it }
                     if (showGattLab) {
                         Text("TX: ${state.activeWriteCharUuid ?: "None"}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
-                        OutlinedTextField(value = hexInput, onValueChange = { hexInput = it }, label = { Text("Raw Hex Command") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = hexInput, onValueChange = { hexInput = it }, label = { Text("Hex Command") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            Button(onClick = { val ok = bleManager.sendRawHex(hexInput); Toast.makeText(context, if (ok) "Sent" else "Connect watch first", Toast.LENGTH_SHORT).show() }, modifier = Modifier.weight(1f)) { Text("Send") }
+                            Button(onClick = { val ok = bleManager.sendRawHex(hexInput); Toast.makeText(context, if (ok) "Sent" else "Not connected", Toast.LENGTH_SHORT).show() }, modifier = Modifier.weight(1f)) { Text(strings.send) }
                             FilledTonalButton(onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("ChronoGlass Dump", bleManager.exportDiagnosticsReport()))
-                                Toast.makeText(context, "Dump copied!", Toast.LENGTH_SHORT).show()
-                            }, modifier = Modifier.weight(1f)) { Text("Copy Dump") }
-                            OutlinedButton(onClick = { bleManager.clearLogs() }) { Text("Clear") }
+                                Toast.makeText(context, "Copied!", Toast.LENGTH_SHORT).show()
+                            }, modifier = Modifier.weight(1f)) { Text(strings.copyDump) }
+                            OutlinedButton(onClick = { bleManager.clearLogs() }) { Text(strings.clear) }
                         }
                     }
                 }
@@ -121,11 +110,22 @@ fun SettingsScreen(state: WatchUiState, bleManager: BleWatchManager, hazeState: 
         item {
             LiquidGlassCard(hazeState, darkTheme, Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("ChronoGlass v2.0.0", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                    Text("Clean-Room WearFit Replacement for HK11 & HK12 Pro Max", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("ChronoGlass v3.0.0", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+                    Text("HK11 Pro Max & HK12 Pro Max • Liquid Glass Companion", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     FilledTonalButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ZeyadSaberDev"))) }) { Text("github.com/ZeyadSaberDev") }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

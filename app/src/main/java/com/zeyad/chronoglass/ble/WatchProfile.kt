@@ -13,8 +13,6 @@ enum class WatchModel(
     HK11_PRO_MAX("HK11 Pro Max", "SF32LB525 • OS26", 410, 494, false),
     GENERIC_WEARFIT("HK / WearFit Watch", "SiFli / WearFit BLE", 410, 494, false);
 
-    val resolutionLabel: String get() = "${screenWidth}x${screenHeight} AMOLED"
-
     companion object {
         fun detectFromName(name: String?): WatchModel {
             val upper = name?.uppercase() ?: return GENERIC_WEARFIT

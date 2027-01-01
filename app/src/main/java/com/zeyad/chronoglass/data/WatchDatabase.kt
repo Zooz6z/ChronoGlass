@@ -44,36 +44,40 @@ data class WatchAlarm(
     val label: String
 )
 
-class WatchDatabase(context: Context) : SQLiteOpenHelper(context, "chronoglass_v2.db", null, 1) {
+data class FavoriteContact(
+    val id: Long = 0,
+    val name: String,
+    val phone: String
+)
+
+data class QrCardItem(
+    val id: Long = 0,
+    val title: String,
+    val content: String
+)
+
+class WatchDatabase(context: Context) : SQLiteOpenHelper(context, "chronoglass_v3.db", null, 1) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE saved_watches (address TEXT PRIMARY KEY, name TEXT NOT NULL, model_tag TEXT NOT NULL, write_char_uuid TEXT, notify_char_uuid TEXT, last_connected_ms INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE health_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL, watch_address TEXT NOT NULL, steps INTEGER NOT NULL, calories INTEGER NOT NULL, heart_rate INTEGER NOT NULL, spo2 INTEGER NOT NULL, bp_sys INTEGER NOT NULL, bp_dia INTEGER NOT NULL, battery INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE packet_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL, direction TEXT NOT NULL, char_uuid TEXT NOT NULL, hex_payload TEXT NOT NULL, note TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE app_filters (package_name TEXT PRIMARY KEY, label TEXT NOT NULL, enabled INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE app_filters (package_name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE alarms (id INTEGER PRIMARY KEY, hour INTEGER NOT NULL, minute INTEGER NOT NULL, enabled INTEGER NOT NULL, label TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE favorite_contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE qr_cards (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE prefs (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
         seedDefaults(db)
     }
 
     private fun seedDefaults(db: SQLiteDatabase) {
-        val apps = listOf(
-            Triple("com.whatsapp", "WhatsApp", 1),
-            Triple("com.whatsapp.w4b", "WhatsApp Business", 1),
-            Triple("org.telegram.messenger", "Telegram", 1),
-            Triple("com.google.android.apps.messaging", "Messages (SMS)", 1),
-            Triple("com.android.incallui", "Phone Calls", 1),
-            Triple("com.facebook.orca", "Messenger", 1),
-            Triple("com.instagram.android", "Instagram", 0),
-            Triple("com.google.android.gm", "Gmail", 1),
-            Triple("com.zhiliaoapp.musically", "TikTok", 0)
-        )
-        apps.forEach { (pkg, label, enabled) ->
-            val cv = ContentValues().apply { put("package_name", pkg); put("label", label); put("enabled", enabled) }
+        listOf("com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "com.google.android.apps.messaging", "com.android.incallui", "com.facebook.orca", "com.google.android.gm").forEach { pkg ->
+            val cv = ContentValues().apply { put("package_name", pkg); put("enabled", 1) }
             db.insertWithOnConflict("app_filters", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
         }
         listOf(
-            WatchAlarm(1, 7, 0, false, "Morning Wake"),
-            WatchAlarm(2, 13, 30, false, "Midday Check"),
-            WatchAlarm(3, 22, 0, false, "Sleep Prep")
+            WatchAlarm(1, 7, 0, false, "منبه الصباح / Morning"),
+            WatchAlarm(2, 13, 30, false, "منبه الظهر / Midday"),
+            WatchAlarm(3, 22, 0, false, "تذكير النوم / Sleep")
         ).forEach { a ->
             val cv = ContentValues().apply { put("id", a.id); put("hour", a.hour); put("minute", a.minute); put("enabled", if (a.enabled) 1 else 0); put("label", a.label) }
             db.insertWithOnConflict("alarms", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -81,6 +85,18 @@ class WatchDatabase(context: Context) : SQLiteOpenHelper(context, "chronoglass_v
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    fun getPref(key: String, default: String): String {
+        readableDatabase.rawQuery("SELECT v FROM prefs WHERE k = ?", arrayOf(key)).use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return default
+    }
+
+    fun setPref(key: String, value: String) {
+        val cv = ContentValues().apply { put("k", key); put("v", value) }
+        writableDatabase.insertWithOnConflict("prefs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
 
     fun upsertWatch(watch: SavedWatch) {
         val cv = ContentValues().apply {
@@ -129,17 +145,31 @@ class WatchDatabase(context: Context) : SQLiteOpenHelper(context, "chronoglass_v
 
     fun clearLogs() { writableDatabase.delete("packet_logs", null, null) }
 
-    fun getAppFilters(): List<Triple<String, String, Boolean>> {
-        val list = mutableListOf<Triple<String, String, Boolean>>()
-        readableDatabase.rawQuery("SELECT package_name, label, enabled FROM app_filters ORDER BY label ASC", null).use { c ->
-            while (c.moveToNext()) list.add(Triple(c.getString(0), c.getString(1), c.getInt(2) == 1))
+    fun getEnabledPackages(): Set<String> {
+        val set = mutableSetOf<String>()
+        readableDatabase.rawQuery("SELECT package_name FROM app_filters WHERE enabled = 1", null).use { c ->
+            while (c.moveToNext()) set.add(c.getString(0))
         }
-        return list
+        return set
     }
 
     fun setAppFilterEnabled(packageName: String, enabled: Boolean) {
-        val cv = ContentValues().apply { put("enabled", if (enabled) 1 else 0) }
-        writableDatabase.update("app_filters", cv, "package_name = ?", arrayOf(packageName))
+        val cv = ContentValues().apply { put("package_name", packageName); put("enabled", if (enabled) 1 else 0) }
+        writableDatabase.insertWithOnConflict("app_filters", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun setAllAppsEnabled(packages: List<String>, enabled: Boolean) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            packages.forEach { pkg ->
+                val cv = ContentValues().apply { put("package_name", pkg); put("enabled", if (enabled) 1 else 0) }
+                db.insertWithOnConflict("app_filters", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun isPackageAllowed(packageName: String): Boolean {
@@ -161,4 +191,34 @@ class WatchDatabase(context: Context) : SQLiteOpenHelper(context, "chronoglass_v
         val cv = ContentValues().apply { put("hour", alarm.hour); put("minute", alarm.minute); put("enabled", if (alarm.enabled) 1 else 0); put("label", alarm.label) }
         writableDatabase.update("alarms", cv, "id = ?", arrayOf(alarm.id.toString()))
     }
+
+    fun addFavoriteContact(name: String, phone: String) {
+        val cv = ContentValues().apply { put("name", name); put("phone", phone) }
+        writableDatabase.insert("favorite_contacts", null, cv)
+    }
+
+    fun getFavoriteContacts(): List<FavoriteContact> {
+        val list = mutableListOf<FavoriteContact>()
+        readableDatabase.rawQuery("SELECT id, name, phone FROM favorite_contacts ORDER BY id DESC", null).use { c ->
+            while (c.moveToNext()) list.add(FavoriteContact(c.getLong(0), c.getString(1), c.getString(2)))
+        }
+        return list
+    }
+
+    fun deleteFavoriteContact(id: Long) { writableDatabase.delete("favorite_contacts", "id = ?", arrayOf(id.toString())) }
+
+    fun addQrCard(title: String, content: String) {
+        val cv = ContentValues().apply { put("title", title); put("content", content) }
+        writableDatabase.insert("qr_cards", null, cv)
+    }
+
+    fun getQrCards(): List<QrCardItem> {
+        val list = mutableListOf<QrCardItem>()
+        readableDatabase.rawQuery("SELECT id, title, content FROM qr_cards ORDER BY id DESC", null).use { c ->
+            while (c.moveToNext()) list.add(QrCardItem(c.getLong(0), c.getString(1), c.getString(2)))
+        }
+        return list
+    }
+
+    fun deleteQrCard(id: Long) { writableDatabase.delete("qr_cards", "id = ?", arrayOf(id.toString())) }
 }

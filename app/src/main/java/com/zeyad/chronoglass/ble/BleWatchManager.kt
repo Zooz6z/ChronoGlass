@@ -14,13 +14,17 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.KeyEvent
+import com.zeyad.chronoglass.data.FavoriteContact
 import com.zeyad.chronoglass.data.HealthSnapshot
 import com.zeyad.chronoglass.data.PacketLogEntry
+import com.zeyad.chronoglass.data.QrCardItem
 import com.zeyad.chronoglass.data.SavedWatch
 import com.zeyad.chronoglass.data.WatchAlarm
 import com.zeyad.chronoglass.data.WatchDatabase
@@ -49,7 +53,7 @@ data class DiscoveredCharacteristicInfo(
 
 data class WatchUiState(
     val status: ConnectionStatus = ConnectionStatus.IDLE,
-    val statusMessage: String = "Tap Scan HK to pair HK11 / HK12 Pro Max",
+    val statusMessage: String = "اضغط بحث للربط مع HK11 / HK12 Pro Max",
     val connectedName: String? = null,
     val connectedAddress: String? = null,
     val connectedModel: WatchModel = WatchModel.HK11_PRO_MAX,
@@ -63,14 +67,17 @@ data class WatchUiState(
     val bpSystolic: Int = 0,
     val bpDiastolic: Int = 0,
     val weatherTempC: Int? = null,
-    val weatherDesc: String = "Tap to sync",
+    val weatherDesc: String = "--",
     val raiseToWake: Boolean = true,
     val is24HourFormat: Boolean = true,
     val sedentaryReminder: Boolean = false,
     val drinkWaterReminder: Boolean = false,
     val dndEnabled: Boolean = false,
+    val callerIdEnabled: Boolean = true,
+    val autoSyncEnabled: Boolean = true,
+    val autoReconnectEnabled: Boolean = true,
     val watchfaceUploadProgress: Float? = null,
-    val watchfaceStatus: String = "Select a photo or preset dial",
+    val watchfaceStatus: String = "اختر خلفية أو صورة وخصّص مكان الساعة ولونها",
     val activeWriteCharUuid: String? = null,
     val activeNotifyCharUuid: String? = null,
     val scannedDevices: List<ScannedWatch> = emptyList(),
@@ -78,7 +85,8 @@ data class WatchUiState(
     val packetLogs: List<PacketLogEntry> = emptyList(),
     val savedWatches: List<SavedWatch> = emptyList(),
     val alarms: List<WatchAlarm> = emptyList(),
-    val autoReconnectEnabled: Boolean = true
+    val favoriteContacts: List<FavoriteContact> = emptyList(),
+    val qrCards: List<QrCardItem> = emptyList()
 )
 
 private sealed class GattOperation {
@@ -100,13 +108,18 @@ class BleWatchManager(private val context: Context, private val database: WatchD
                 savedWatches = database.getSavedWatches(),
                 packetLogs = database.getRecentLogs(),
                 alarms = database.getAlarms(),
+                favoriteContacts = database.getFavoriteContacts(),
+                qrCards = database.getQrCards(),
                 batteryPercent = h?.battery ?: 0,
-                steps = h?.steps ?: 0,
+                steps = h?.steps?.takeIf { it in 0..150_000 } ?: 0,
                 calories = h?.calories ?: 0,
                 heartRateBpm = h?.heartRate ?: 0,
                 spo2Percent = h?.spo2 ?: 0,
                 bpSystolic = h?.bpSystolic ?: 0,
-                bpDiastolic = h?.bpDiastolic ?: 0
+                bpDiastolic = h?.bpDiastolic ?: 0,
+                callerIdEnabled = database.getPref("caller_id", "1") == "1",
+                autoSyncEnabled = database.getPref("auto_sync", "1") == "1",
+                autoReconnectEnabled = database.getPref("auto_reconnect", "1") == "1"
             )
         }
     )
@@ -117,6 +130,7 @@ class BleWatchManager(private val context: Context, private val database: WatchD
     private var activeNotifyChar: BluetoothGattCharacteristic? = null
     private var isScanning = false
     private var reconnectJob: Job? = null
+    private var autoSyncJob: Job? = null
     private var reconnectAttempt = 0
     private var lastTargetAddress: String? = null
     private val operationQueue = ConcurrentLinkedQueue<GattOperation>()
@@ -142,13 +156,13 @@ class BleWatchManager(private val context: Context, private val database: WatchD
     fun startScan() {
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null || adapter?.isEnabled != true) {
-            _state.update { it.copy(status = ConnectionStatus.ERROR, statusMessage = "Turn on Bluetooth first") }
+            _state.update { it.copy(status = ConnectionStatus.ERROR, statusMessage = "شغّل البلوتوث أولاً") }
             return
         }
         scannedMap.clear()
         scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCallback)
         isScanning = true
-        _state.update { it.copy(status = ConnectionStatus.SCANNING, statusMessage = "Scanning for HK11 / HK12 Pro Max...", scannedDevices = emptyList()) }
+        _state.update { it.copy(status = ConnectionStatus.SCANNING, statusMessage = "جاري البحث عن HK11 / HK12...", scannedDevices = emptyList()) }
         scope.launch { delay(15_000); if (isScanning) stopScan() }
     }
 
@@ -156,7 +170,7 @@ class BleWatchManager(private val context: Context, private val database: WatchD
         if (!isScanning) return
         runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
         isScanning = false
-        if (_state.value.status == ConnectionStatus.SCANNING) _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "Scan finished") }
+        if (_state.value.status == ConnectionStatus.SCANNING) _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "انتهى البحث") }
     }
 
     fun connect(address: String, displayName: String? = null) {
@@ -165,7 +179,7 @@ class BleWatchManager(private val context: Context, private val database: WatchD
         val resolvedName = displayName ?: device.name ?: address
         disconnectInternal(false)
         _state.update {
-            it.copy(status = ConnectionStatus.CONNECTING, statusMessage = "Connecting to $resolvedName...", connectedName = resolvedName, connectedAddress = address, connectedModel = WatchModel.detectFromName(resolvedName))
+            it.copy(status = ConnectionStatus.CONNECTING, statusMessage = "جاري الربط مع $resolvedName...", connectedName = resolvedName, connectedAddress = address, connectedModel = WatchModel.detectFromName(resolvedName))
         }
         logPacket("INFO", "-", "", "Connecting to $resolvedName ($address)")
         activeGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
@@ -173,8 +187,8 @@ class BleWatchManager(private val context: Context, private val database: WatchD
     }
 
     fun disconnect() {
-        reconnectJob?.cancel(); disconnectInternal(true); WatchConnectionService.stop(context)
-        _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "Disconnected", activeWriteCharUuid = null, activeNotifyCharUuid = null) }
+        reconnectJob?.cancel(); autoSyncJob?.cancel(); disconnectInternal(true); WatchConnectionService.stop(context)
+        _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "غير متصل", activeWriteCharUuid = null, activeNotifyCharUuid = null) }
     }
 
     private fun disconnectInternal(clearTarget: Boolean) {
@@ -184,7 +198,27 @@ class BleWatchManager(private val context: Context, private val database: WatchD
         activeGatt = null
     }
 
-    fun setAutoReconnect(enabled: Boolean) { _state.update { it.copy(autoReconnectEnabled = enabled) } }
+    fun setAutoReconnect(enabled: Boolean) { database.setPref("auto_reconnect", if (enabled) "1" else "0"); _state.update { it.copy(autoReconnectEnabled = enabled) } }
+    fun setCallerIdEnabled(enabled: Boolean) { database.setPref("caller_id", if (enabled) "1" else "0"); _state.update { it.copy(callerIdEnabled = enabled) } }
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        database.setPref("auto_sync", if (enabled) "1" else "0")
+        _state.update { it.copy(autoSyncEnabled = enabled) }
+        if (enabled && _state.value.status == ConnectionStatus.READY) startPeriodicAutoSync() else autoSyncJob?.cancel()
+    }
+
+    private fun startPeriodicAutoSync() {
+        autoSyncJob?.cancel()
+        if (!_state.value.autoSyncEnabled) return
+        autoSyncJob = scope.launch {
+            while (_state.value.status == ConnectionStatus.READY && _state.value.autoSyncEnabled) {
+                delay(15 * 60_000L)
+                if (_state.value.status == ConnectionStatus.READY) {
+                    syncTime(); requestBattery(); syncHealth(); syncWeatherNow()
+                }
+            }
+        }
+    }
+
     fun syncTime() = sendCommand(WearFitProtocol.buildTimeSyncPacket(), "Sync Time")
     fun requestBattery() = sendCommand(WearFitProtocol.buildRequestBatteryPacket(), "Request Battery")
     fun syncHealth() = sendCommand(WearFitProtocol.buildSyncHealthPacket(), "Sync Steps & Health")
@@ -199,21 +233,44 @@ class BleWatchManager(private val context: Context, private val database: WatchD
     fun setDrinkWaterReminder(enabled: Boolean) { _state.update { it.copy(drinkWaterReminder = enabled) }; sendCommand(WearFitProtocol.buildDrinkWaterPacket(enabled), "DrinkWater=$enabled") }
     fun setDnd(enabled: Boolean) { _state.update { it.copy(dndEnabled = enabled) }; sendCommand(WearFitProtocol.buildDndPacket(enabled), "DND=$enabled") }
 
-    fun toggleAlarm(alarm: WatchAlarm, enabled: Boolean) {
-        val updated = alarm.copy(enabled = enabled)
-        database.updateAlarm(updated)
-        _state.update { it.copy(alarms = database.getAlarms()) }
-        sendCommand(WearFitProtocol.buildAlarmPacket(updated.id, updated.enabled, updated.hour, updated.minute), "Alarm #${updated.id}")
+    fun dispatchMediaKey(keyCode: Int) {
+        runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        }
     }
 
-    fun pushContact(name: String, phone: String) {
+    fun updateAlarm(alarm: WatchAlarm) {
+        database.updateAlarm(alarm)
+        _state.update { it.copy(alarms = database.getAlarms()) }
+        sendCommand(WearFitProtocol.buildAlarmPacket(alarm.id, alarm.enabled, alarm.hour, alarm.minute), "Alarm #${alarm.id} ${alarm.hour}:${alarm.minute}")
+    }
+
+    fun addAndPushContact(name: String, phone: String) {
+        database.addFavoriteContact(name, phone)
+        _state.update { it.copy(favoriteContacts = database.getFavoriteContacts()) }
         val mtu = (_state.value.negotiatedMtu - 3).coerceAtLeast(20)
         WearFitProtocol.buildContactPushPackets(name, phone, mtu).forEachIndexed { idx, chunk -> sendCommand(chunk, "Contact $name (${idx + 1})") }
     }
 
+    fun removeFavoriteContact(id: Long) {
+        database.deleteFavoriteContact(id)
+        _state.update { it.copy(favoriteContacts = database.getFavoriteContacts()) }
+    }
+
+    fun addQrCard(title: String, content: String) {
+        database.addQrCard(title, content)
+        _state.update { it.copy(qrCards = database.getQrCards()) }
+    }
+
+    fun removeQrCard(id: Long) {
+        database.deleteQrCard(id)
+        _state.update { it.copy(qrCards = database.getQrCards()) }
+    }
+
     fun syncWeatherNow() {
         scope.launch {
-            _state.update { it.copy(weatherDesc = "Updating...") }
             WeatherRepository.fetchCurrentWeather().fold(
                 onSuccess = { w ->
                     _state.update { it.copy(weatherTempC = w.temperatureC, weatherDesc = w.description) }
@@ -230,10 +287,16 @@ class BleWatchManager(private val context: Context, private val database: WatchD
         WearFitProtocol.buildNotificationPackets(appId, title, body, mtuLimit).forEachIndexed { idx, chunk -> sendCommand(chunk, "Alert ${idx + 1}: $title") }
     }
 
+    fun pushIncomingCallAlert(callerName: String, callerNumber: String) {
+        val mtuLimit = (_state.value.negotiatedMtu - 3).coerceAtLeast(20)
+        WearFitProtocol.buildNotificationPackets(WearFitProtocol.APP_CALL, callerName, callerNumber, mtuLimit)
+            .forEachIndexed { idx, chunk -> sendCommand(chunk, "Call ID ${idx + 1}: $callerName") }
+    }
+
     fun uploadCustomWatchface(bitmap: Bitmap) {
-        if (activeWriteChar == null) { _state.update { it.copy(watchfaceStatus = "Connect HK11/HK12 Pro Max first") }; return }
+        if (activeWriteChar == null) { _state.update { it.copy(watchfaceStatus = "اربط الساعة أولاً قبل إرسال الخلفية") }; return }
         scope.launch {
-            _state.update { it.copy(watchfaceUploadProgress = 0.02f, watchfaceStatus = "Encoding RGB565 dial...") }
+            _state.update { it.copy(watchfaceUploadProgress = 0.02f, watchfaceStatus = "جاري تجهيز الخلفية RGB565...") }
             val rgb565 = WearFitProtocol.convertBitmapToRgb565(bitmap, 240, 284)
             sendCommand(WearFitProtocol.buildWatchfaceHeaderPacket(rgb565.size, 240, 284), "Watchface Header (${rgb565.size} B)")
             val chunkSize = (_state.value.negotiatedMtu - 3).coerceIn(20, 480)
@@ -245,11 +308,11 @@ class BleWatchManager(private val context: Context, private val database: WatchD
                 activeWriteChar?.let { enqueue(GattOperation.WriteChar(it, slice, "Dial Chunk ${sent + 1}/$totalChunks")) }
                 offset = end; sent++
                 if (sent % 10 == 0 || sent == totalChunks) {
-                    _state.update { it.copy(watchfaceUploadProgress = sent.toFloat() / totalChunks.toFloat(), watchfaceStatus = "Streaming dial ${(sent * 100) / totalChunks}%...") }
+                    _state.update { it.copy(watchfaceUploadProgress = sent.toFloat() / totalChunks.toFloat(), watchfaceStatus = "جاري الإرسال ${(sent * 100) / totalChunks}%...") }
                     delay(18)
                 }
             }
-            _state.update { it.copy(watchfaceUploadProgress = null, watchfaceStatus = "Dial stream sent ($totalChunks chunks)") }
+            _state.update { it.copy(watchfaceUploadProgress = null, watchfaceStatus = "تم إرسال الحزم ($totalChunks جزء) • ملاحظة: فيرموير SiFli يحتاج ملف eZIP") }
         }
     }
 
@@ -308,12 +371,12 @@ class BleWatchManager(private val context: Context, private val database: WatchD
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                 reconnectAttempt = 0
-                _state.update { it.copy(status = ConnectionStatus.DISCOVERING, statusMessage = "Connected • Negotiating MTU...") }
+                _state.update { it.copy(status = ConnectionStatus.DISCOVERING, statusMessage = "متصل • جاري التهيئة...") }
                 if (!gatt.requestMtu(512)) gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                operationQueue.clear(); operationInFlight = false
+                operationQueue.clear(); operationInFlight = false; autoSyncJob?.cancel()
                 if (_state.value.autoReconnectEnabled && lastTargetAddress != null) scheduleReconnect()
-                else _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "Disconnected") }
+                else _state.update { it.copy(status = ConnectionStatus.IDLE, statusMessage = "انقطع الاتصال") }
             }
         }
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) { _state.update { it.copy(negotiatedMtu = mtu) }; gatt.discoverServices() }
@@ -343,10 +406,11 @@ class BleWatchManager(private val context: Context, private val database: WatchD
             activeWriteChar = bestWrite; activeNotifyChar = bestNotify
             val addr = gatt.device.address; val name = _state.value.connectedName ?: gatt.device.name ?: addr
             database.upsertWatch(SavedWatch(addr, name, _state.value.connectedModel.displayName, bestWrite?.uuid?.toString(), bestNotify?.uuid?.toString(), System.currentTimeMillis()))
-            _state.update { it.copy(status = ConnectionStatus.READY, statusMessage = "Connected • Ready", discoveredCharacteristics = discovered, activeWriteCharUuid = bestWrite?.uuid?.toString(), activeNotifyCharUuid = bestNotify?.uuid?.toString(), savedWatches = database.getSavedWatches()) }
+            _state.update { it.copy(status = ConnectionStatus.READY, statusMessage = "متصل • جاهز", discoveredCharacteristics = discovered, activeWriteCharUuid = bestWrite?.uuid?.toString(), activeNotifyCharUuid = bestNotify?.uuid?.toString(), savedWatches = database.getSavedWatches()) }
             bestNotify?.let { enqueue(GattOperation.EnableNotify(it)) }
             batteryChar?.let { enqueue(GattOperation.ReadChar(it)) }
             syncTime(); requestBattery(); syncHealth(); syncWeatherNow()
+            startPeriodicAutoSync()
         }
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) { finishOperation() }
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) { finishOperation() }
@@ -382,14 +446,14 @@ class BleWatchManager(private val context: Context, private val database: WatchD
     private fun scheduleReconnect() {
         reconnectJob?.cancel(); val target = lastTargetAddress ?: return
         val backoff = listOf(2L, 4L, 8L, 15L, 30L)[reconnectAttempt.coerceAtMost(4)]; reconnectAttempt++
-        _state.update { it.copy(status = ConnectionStatus.RECONNECTING, statusMessage = "Reconnecting in ${backoff}s...") }
+        _state.update { it.copy(status = ConnectionStatus.RECONNECTING, statusMessage = "إعادة الاتصال خلال ${backoff}ث...") }
         reconnectJob = scope.launch { delay(backoff * 1000); connect(target, _state.value.connectedName) }
     }
 
     fun exportDiagnosticsReport(): String {
         val s = _state.value
         return buildString {
-            appendLine("=== ChronoGlass v2.0 BLE Diagnostics ===")
+            appendLine("=== ChronoGlass v3.0 BLE Diagnostics ===")
             appendLine("Watch: ${s.connectedName} (${s.connectedAddress}) FW=${s.firmwareVersion} MTU=${s.negotiatedMtu}")
             appendLine("TX=${s.activeWriteCharUuid} | RX=${s.activeNotifyCharUuid}")
             s.discoveredCharacteristics.forEach { appendLine("SVC=${it.serviceUuid} | CHR=${it.charUuid}") }

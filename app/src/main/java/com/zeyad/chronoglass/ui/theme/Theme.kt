@@ -7,6 +7,8 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 
 val VitalityEmerald = Color(0xFF0EA571)
 val ActiveCoral = Color(0xFFEF4444)
@@ -32,10 +34,14 @@ private val DarkColors = darkColorScheme(
 )
 
 @Composable
-fun ChronoGlassTheme(darkTheme: Boolean = false, content: @Composable () -> Unit) {
+fun ChronoGlassTheme(darkTheme: Boolean = false, isRtl: Boolean = true, content: @Composable () -> Unit) {
     val scheme = if (darkTheme) DarkColors else LightColors
+    val layoutDir = if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
     MaterialTheme(colorScheme = scheme) {
-        CompositionLocalProvider(LocalContentColor provides scheme.onBackground) {
+        CompositionLocalProvider(
+            LocalContentColor provides scheme.onBackground,
+            LocalLayoutDirection provides layoutDir
+        ) {
             content()
         }
     }

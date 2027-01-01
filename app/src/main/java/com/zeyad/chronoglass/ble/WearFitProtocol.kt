@@ -86,7 +86,7 @@ object WearFitProtocol {
     }
 
     fun buildContactPushPackets(name: String, phone: String, mtuPayloadLimit: Int = 200): List<ByteArray> {
-        val nameBytes = name.take(20).toByteArray(Charsets.UTF_8)
+        val nameBytes = name.take(24).toByteArray(Charsets.UTF_8)
         val phoneBytes = phone.take(20).toByteArray(Charsets.UTF_8)
         val payload = ByteArray(2 + nameBytes.size + phoneBytes.size)
         payload[0] = nameBytes.size.toByte()
@@ -97,7 +97,7 @@ object WearFitProtocol {
     }
 
     fun buildNotificationPackets(appId: Byte, title: String, body: String, mtuPayloadLimit: Int = 200): List<ByteArray> {
-        val combined = if (title.isNotBlank()) "$title: $body" else body
+        val combined = if (title.isNotBlank() && body.isNotBlank()) "$title: $body" else title.ifBlank { body }
         val utf8 = combined.toByteArray(Charsets.UTF_8)
         val trimmed = if (utf8.size > 160) utf8.copyOf(160) else utf8
         val payload = ByteArray(2 + trimmed.size)
@@ -182,6 +182,11 @@ object WearFitProtocol {
         val note: String? = null
     )
 
+    private fun read24(data: ByteArray, idx: Int): Int {
+        if (idx + 2 >= data.size) return -1
+        return ((data[idx].toInt() and 0xFF) shl 16) or ((data[idx + 1].toInt() and 0xFF) shl 8) or (data[idx + 2].toInt() and 0xFF)
+    }
+
     fun parseIncomingPacket(characteristicUuid: String, data: ByteArray): ParsedTelemetry {
         val lowerUuid = characteristicUuid.lowercase()
         if (lowerUuid.contains("2a19") && data.isNotEmpty()) {
@@ -218,14 +223,28 @@ object WearFitProtocol {
                     }
                 }
                 0x51 -> {
-                    if (data.size >= 12) {
-                        val steps = ((data[6].toInt() and 0xFF) shl 16) or ((data[7].toInt() and 0xFF) shl 8) or (data[8].toInt() and 0xFF)
-                        val kcal = ((data[9].toInt() and 0xFF) shl 16) or ((data[10].toInt() and 0xFF) shl 8) or (data[11].toInt() and 0xFF)
-                        ParsedTelemetry(steps = steps, calories = kcal, note = "Steps=$steps, Kcal=$kcal (0x51)")
-                    } else if (data.size >= 9) {
-                        val steps = ((data[6].toInt() and 0xFF) shl 16) or ((data[7].toInt() and 0xFF) shl 8) or (data[8].toInt() and 0xFF)
-                        ParsedTelemetry(steps = steps, note = "Steps=$steps (0x51)")
-                    } else ParsedTelemetry(note = "Health Frame (0x51)")
+                    // Guard against WearFit 0x51 date-prefixed frames (where bytes 6..8 are YY MM DD like 0x1B 01 01 = 1769729)
+                    val s6 = read24(data, 6)
+                    val s11 = read24(data, 11)
+                    val s12 = read24(data, 12)
+                    when {
+                        sub == 0x08 && s6 in 0..150_000 -> {
+                            val kcal = read24(data, 9).takeIf { it in 0..20_000 }
+                            ParsedTelemetry(steps = s6, calories = kcal, note = "Steps=$s6 Kcal=${kcal ?: 0} (0x51/08)")
+                        }
+                        s6 in 0..150_000 && data.size >= 12 -> {
+                            val kcal = read24(data, 9).takeIf { it in 0..20_000 }
+                            ParsedTelemetry(steps = s6, calories = kcal, note = "Steps=$s6 Kcal=${kcal ?: 0} (0x51)")
+                        }
+                        s11 in 0..150_000 && data.size >= 14 -> {
+                            val kcal = read24(data, 14).takeIf { it in 0..20_000 }
+                            ParsedTelemetry(steps = s11, calories = kcal, note = "Steps=$s11 (0x51 date-prefixed)")
+                        }
+                        s12 in 0..150_000 && data.size >= 15 -> {
+                            ParsedTelemetry(steps = s12, note = "Steps=$s12 (0x51 alt)")
+                        }
+                        else -> ParsedTelemetry(note = "Health History Frame 0x51/$sub (${data.size}B)")
+                    }
                 }
                 0x7D -> ParsedTelemetry(findPhoneTriggered = true, note = "Watch triggered Find Phone! (0x7D)")
                 0x81 -> ParsedTelemetry(note = "Watch pressed Call Reject (0x81)")

@@ -48,7 +48,7 @@ jobs:
       - name: Consolidated CI Summary
         if: always()
         run: |
-          echo "### ChronoGlass v2.0 CI Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "### ChronoGlass v3.0 CI Build Summary" >> $GITHUB_STEP_SUMMARY
           echo "- Unit Tests: ${{ steps.tests.outcome }}" >> $GITHUB_STEP_SUMMARY
           echo "- Android Lint: ${{ steps.lint.outcome }}" >> $GITHUB_STEP_SUMMARY
           echo "- Debug APK: ${{ steps.debug_apk.outcome }}" >> $GITHUB_STEP_SUMMARY

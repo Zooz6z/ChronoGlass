@@ -30,10 +30,10 @@ class WatchConnectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val watchName = intent?.getStringExtra(EXTRA_WATCH_NAME) ?: "HK Pro Max"
-        startForeground(NOTIFICATION_ID, buildNotification(watchName, "Maintaining BLE link..."))
+        startForeground(NOTIFICATION_ID, buildNotification(watchName, "متصل في الخلفية • Auto-Sync Active"))
         scope.launch {
             ChronoGlassApp.instance.bleManager.state.collectLatest { st ->
-                val subtitle = if (st.status == ConnectionStatus.READY) "Connected • ${st.batteryPercent}% Battery • ${st.steps} steps" else st.statusMessage
+                val subtitle = if (st.status == ConnectionStatus.READY) "متصل • ${st.batteryPercent}% • ${st.steps} خطوة" else st.statusMessage
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(st.connectedName ?: watchName, subtitle))
             }
         }

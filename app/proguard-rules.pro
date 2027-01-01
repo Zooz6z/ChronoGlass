@@ -1,4 +1,3 @@
--keep class com.zeyad.chronoglass.ble.** { *; }
--keep class com.zeyad.chronoglass.data.** { *; }
--dontwarn com.kyant.backdrop.**
+-keep class com.zeyad.chronoglass.** { *; }
 -dontwarn dev.chrisbanes.haze.**
+-dontwarn com.kyant.backdrop.**
