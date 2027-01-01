@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ChronoGlass</string>
+    <string name="notification_listener_label">ChronoGlass Watch Notifications</string>
+</resources>
